@@ -716,7 +716,7 @@
 <script>
 const $ = (id) => document.getElementById(id);
 const CBB_STATIC = true;
-const CBB_ASSET_V = "20261127043002";
+const CBB_ASSET_V = "20261129034030";
 const CBB_ASSET_V = "";
 const state = {
   book: null, view: "edges", game: "", league: "cbb", market: "spread", marketName: "all",
@@ -996,9 +996,10 @@ function implied(price) {
   return n < 0 ? (-n) / ((-n) + 100) : 100 / (n + 100);
 }
 function americanFromProb(prob) {
-  if (prob == null || prob <= 0 || prob >= 1) return null;
-  if (prob >= 0.5) return Math.round(-100 * prob / (1 - prob));
-  return Math.round(100 * (1 - prob) / prob);
+  const p = clampProb(prob);
+  if (p == null) return null;
+  if (p >= 0.5) return Math.round(-100 * p / (1 - p));
+  return Math.round(100 * (1 - p) / p);
 }
 function projLabel(value, { spread = false } = {}) {
   if (value == null || value === "") return "";
@@ -2197,8 +2198,11 @@ function bettorOddsMean(row) {
 function labsAgreeOnPrice(row) {
   /** Bettor Odds + My proj agree on the posted price (same side of the line). */
   if (!row) return false;
-  if (row.labs_agree === true || row.labs_agree === 1 || row.labs_agree === "true" || row.labs_agree === "True") {
-    return bettorOddsMean(row) != null && myProjMean(row) != null;
+  // Never trust row.labs_agree here — Clear stamps it true when price_src is
+  // sim/labs (no second source), which is not real Agree for this view.
+  if (row.model_from_labs === true || row.model_from_labs === 1
+    || row.model_from_labs === "true" || row.model_from_labs === "True") {
+    return false;
   }
   const labs = bettorOddsMean(row);
   const mine = myProjMean(row);
@@ -2233,7 +2237,7 @@ function lightDecorate(bet) {
       || quotes.find((row) => labsAgreeOnPrice(row) && row.ev != null)
       || quotes.find((row) => labsAgreeOnPrice(row));
   }
-  if (!pick) {
+  if (!pick && state.boardView !== "agree") {
     pick = quotes.find((row) => row.clear && row.ev != null) || quotes.find((row) => row.ev != null) || quotes[0];
   }
   return {
@@ -2894,13 +2898,15 @@ function formPanelHtml(bet, form) {
   const avg = form && form.avg != null
     ? Number(form.avg)
     : (pick.l5_avg != null ? Number(pick.l5_avg) : null);
+  // Prefer the board's dampened model_prob (alt shrink / display_prob). Raw CDF
+  // on a thin std vs a far line prints fake 100% locks — never do that here.
   let chance = null;
-  if (Number.isFinite(mean) && Number.isFinite(std) && Number.isFinite(line)) {
-    const overP = 1 - normalCdf(line, mean, std);
-    chance = side === "under" ? (1 - overP) : overP;
-  } else if (pick.model_prob != null) {
+  if (pick.model_prob != null && Number.isFinite(Number(pick.model_prob))) {
     chance = Number(pick.model_prob);
+  } else if (Number.isFinite(mean) && Number.isFinite(line)) {
+    chance = fairProbAtLine(mean, line, side, false);
   }
+  chance = clampProb(chance);
   const hitN = values.length
     ? values.filter((v) => (side === "under" ? v < line : v > line)).length
     : null;
@@ -2919,7 +2925,7 @@ function formPanelHtml(bet, form) {
   return `<div class="form-card">
     <h4>The model next to last ${nGames} games</h4>
     <div class="form-stats">
-      <div><span>Chance of ${escapeHtml(lineLabel)}</span><b>${chance == null ? "—" : Math.round(chance * 100) + "%"}</b></div>
+      <div><span>Chance of ${escapeHtml(lineLabel)}</span><b>${pctLabel(chance)}</b></div>
       <div><span>Model expects</span><b>${Number.isFinite(mean) ? lineTxt(mean) : "—"}</b></div>
       <div><span>L10 average</span><b>${avg == null || !Number.isFinite(avg) ? (loading ? "…" : "—") : lineTxt(avg)}</b></div>
       <div><span>Usual range</span><b>${usualLo == null || usualHi == null ? "—" : `${lineTxt(usualLo)}–${lineTxt(usualHi)}`}</b></div>
@@ -2941,14 +2947,17 @@ function caption(bet) {
   if (bet.line == null) return "";
   const sims = 1000;
   if (isSpread(bet)) {
-    const coverP = bet.overProb != null ? bet.overProb : (bet.pick && bet.pick.model_prob);
+    const coverP = clampProb(
+      bet.overProb != null ? bet.overProb : (bet.pick && bet.pick.model_prob)
+    );
     const coverN = coverP == null ? null : Math.round(coverP * sims);
     const who = teamName(bet.pick) || "this side";
     if (coverN == null) return "";
     const src = fairSource(bet);
     return `<div class="caption">${src} ${who} covers ${signedLine(bet.line)} in ${coverN} of ${sims} · fair ${signedLine(spreadProjLine(bet.mean))}</div>`;
   }
-  const overN = bet.overProb == null ? null : Math.round(bet.overProb * sims);
+  const overP = clampProb(bet.overProb);
+  const overN = overP == null ? null : Math.round(overP * sims);
   if (overN == null) return `<div class="caption">Dashed is the fair projection</div>`;
   return `<div class="caption">${fairSource(bet)} over ${lineTxt(bet.line)} in ${overN} of ${sims} · under in ${sims - overN} · dashed is ${lineTxt(bet.mean)}</div>`;
 }
@@ -3186,6 +3195,19 @@ function titleOf(bet) {
 function defaultStd(mean) {
   return Math.max(2.0, 1.7 + 0.95 * Math.sqrt(Math.abs(Number(mean) || 0)));
 }
+/** Soft-cap for UI probs — never print 0% / 100% locks on sports outcomes. */
+function clampProb(prob, lo = 0.02, hi = 0.98) {
+  if (prob == null || prob === "") return null;
+  const p = Number(prob);
+  if (!Number.isFinite(p)) return null;
+  return Math.min(hi, Math.max(lo, p));
+}
+function pctLabel(prob) {
+  const p = clampProb(prob);
+  if (p == null) return "—";
+  // Belt-and-suspenders: rounding must never surface 0% or 100%.
+  return `${Math.min(99, Math.max(1, Math.round(p * 100)))}%`;
+}
 function normalCdf(x, mean, std) {
   const z = (Number(x) - Number(mean)) / (Number(std) * Math.SQRT2);
   const t = 1 / (1 + 0.3275911 * Math.abs(z));
@@ -3201,8 +3223,7 @@ function fairProbAtLine(mean, line, side, spread) {
   if (spread) p = 1 - normalCdf(-Number(line), mean, std);
   else if (side === "under") p = normalCdf(Number(line), mean, std);
   else p = 1 - normalCdf(Number(line), mean, std);
-  if (!Number.isFinite(p)) return null;
-  return Math.min(Math.max(p, 0.01), 0.99);
+  return clampProb(p);
 }
 function withMiyaFields(quote, bet) {
   /** Pull Evan Miya tip off any quote in the group — best-book pick often lacks it. */
@@ -3873,6 +3894,7 @@ const BOX_STATS_CFB = [
   ["anytime_td", "aTD"],
 ];
 const boxCache = {};
+const BOX_CACHE_TTL_MS = 45000;
 function clearBoxCache() {
   for (const key of Object.keys(boxCache)) delete boxCache[key];
 }
@@ -4083,9 +4105,13 @@ function boxFootballColumn(name, logoSrc, players, accent, injuredKeys, league, 
       const pyds = Number(boxStat(p, "passing_yards"));
       // Hide non-starter QBs that only have residual rush/ATD crumbs.
       if ((pa >= 1.5 || pyds >= 20) && key && key !== starterPassKey) return false;
-      return (Number.isFinite(att) ? att : car) >= 1.5 || yds >= 8;
+      const carries = Number.isFinite(att) ? att : car;
+      // Real box: RB1–RB3 + QB sneak. Ignore 1–2 carry jet-sweep crumbs.
+      if (key && key === starterPassKey) return carries >= 2.0 || yds >= 8;
+      return carries >= 4.0 || yds >= 15;
     })
-    .sort((a, b) => (Number(boxStat(b, "rushing_yards")) || 0) - (Number(boxStat(a, "rushing_yards")) || 0));
+    .sort((a, b) => (Number(boxStat(b, "rushing_yards")) || 0) - (Number(boxStat(a, "rushing_yards")) || 0))
+    .slice(0, 3);
   const receiving = players
     .filter((p) => {
       const key = String(p.player || p.name || "").toLowerCase().replace(/[^a-z0-9]+/g, "");
@@ -4400,13 +4426,16 @@ async function openBox(id) {
   const desk = ((state.book && state.book.games) || []).find((game) => String(game.id || game.game) === String(id));
   $("boxBody").innerHTML = `<div class="empty">Loading the sim box score…</div>`;
   modal.classList.add("open");
-  // Never reuse a prior payload — resims / injury flips must show immediately.
-  delete boxCache[id];
+  const hit = boxCache[id];
+  if (hit && hit.payload && (Date.now() - (hit.at || 0)) < BOX_CACHE_TTL_MS) {
+    $("boxBody").innerHTML = boxHtml(hit.payload, desk);
+    return;
+  }
   try {
     if (CBB_STATIC) {
       const payload = boxPayloadFromBoard(id, desk);
       if (!payload) throw new Error("missing");
-      boxCache[id] = payload;
+      boxCache[id] = { at: Date.now(), payload };
       $("boxBody").innerHTML = boxHtml(payload, desk);
       return;
     }
@@ -4415,13 +4444,14 @@ async function openBox(id) {
       cache: "no-store",
     });
     if (!response.ok) throw new Error("missing");
-    boxCache[id] = await response.json();
-    $("boxBody").innerHTML = boxHtml(boxCache[id], desk);
+    const payload = await response.json();
+    boxCache[id] = { at: Date.now(), payload };
+    $("boxBody").innerHTML = boxHtml(payload, desk);
   } catch (err) {
     // Last resort: synthesize from whatever is already on the board.
     const fallback = boxPayloadFromBoard(id, desk);
     if (fallback) {
-      boxCache[id] = fallback;
+      boxCache[id] = { at: Date.now(), payload: fallback };
       $("boxBody").innerHTML = boxHtml(fallback, desk);
       return;
     }
